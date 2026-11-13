@@ -88,5 +88,17 @@
     "seen": 1794467895.416928,
     "ast_hash": "f689a308e618994b4db4a194dab0baf4",
     "semantic_hash": "f689a308e618994b4db4a194dab0baf4"
+  },
+  ".claude/settings.json": {
+    "mtime": 1794467905.186067,
+    "seen": 1794597280.9328902,
+    "ast_hash": "40eadf8e9a0b316cd1dcfb6a09e35692",
+    "semantic_hash": ""
+  },
+  "CLAUDE.md": {
+    "mtime": 1794467905.1854625,
+    "seen": 1794597280.932907,
+    "ast_hash": "67d88e9d0760c3ba54c75dfd9551c1c5",
+    "semantic_hash": ""
   }
 }
