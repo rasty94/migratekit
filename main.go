@@ -3,9 +3,17 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/erikgeiser/promptkit/confirmation"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/flavors"
@@ -57,28 +65,44 @@ var CompressionMethodOptsIds = map[CompressionMethodOpts][]string{
 }
 
 var (
-	debug                bool
-	endpoint             string
-	username             string
-	password             string
-	path                 string
-	compressionMethod    CompressionMethodOpts = Skipz
-	flavorId             string
-	networkMapping       cmd.NetworkMappingFlag
-	availabilityZone     string
-	volumeType           string
-	securityGroups       []string
-	enablev2v            bool
-	busType              BusTypeOpts
-	vzUnsafeVolumeByName bool
-	osType               string
-    enableQemuGuestAgent bool
+	debug                  bool
+	endpoint               string
+	username               string
+	password               string
+	vmwareInsecure         bool
+	path                   string
+	compressionMethod      CompressionMethodOpts = Skipz
+	flavorId               string
+	networkMapping         cmd.NetworkMappingFlag
+	availabilityZone       string
+	volumeType             string
+	securityGroups         []string
+	configDrive            bool
+	enablev2v              bool
+	busType                BusTypeOpts
+	vzUnsafeVolumeByName   bool
+	deleteExistingSnapshot bool
+	osType                 string
+	enableQemuGuestAgent   bool
+	guestNetworkConfigs    []string
+	luksKeyFiles           []string
 )
+
+var activeSourceLease *vmware.MigrationLease
+var recoverSourceLock bool
 
 var rootCmd = &cobra.Command{
 	Use:   "migratekit",
 	Short: "Near-live migration toolkit for VMware to OpenStack",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// Validate before authentication, replication or shutting down the source.
+		keyArgs, keyErr := validateLUKSKeyOptions(luksKeyFiles, enablev2v, cmd.Name())
+		if keyErr != nil {
+			return keyErr
+		}
+		if err := validateGuestNetworkOptions(guestNetworkConfigs, enablev2v, cmd.Name(), networkMapping.Mappings); err != nil {
+			return err
+		}
 		if debug {
 			log.SetLevel(log.DebugLevel)
 		}
@@ -97,14 +121,14 @@ var rootCmd = &cobra.Command{
 		// 	log.Fatal("Invalid bus type: ", busType, ". Valid options are: ", validBuses)
 		// }
 
-		thumbprint, err := vmware.GetEndpointThumbprint(endpointUrl)
+		thumbprint, err := vmware.GetEndpointThumbprint(endpointUrl, vmwareInsecure)
 		if err != nil {
 			return err
 		}
 
-		ctx := context.TODO()
+		ctx := cmd.Context()
 
-		soapClient := soap.NewClient(endpointUrl, true)
+		soapClient := soap.NewClient(endpointUrl, vmwareInsecure)
 		vimClient, err := vim25.NewClient(ctx, soapClient)
 		if err != nil {
 			log.WithError(err).Error("Failed to create VMware client")
@@ -153,28 +177,24 @@ var rootCmd = &cobra.Command{
 			return err
 		}
 
+		if err := vmware.ValidateSnapshotDisks(o.Config.Hardware.Device); err != nil {
+			return err
+		}
+		if err := validateGuestNetworkMACsOnVM(guestNetworkConfigs, o.Config.Hardware.Device); err != nil {
+			return err
+		}
+
 		if o.Config.ChangeTrackingEnabled == nil || !*o.Config.ChangeTrackingEnabled {
 			return errors.New("change tracking is not enabled on the virtual machine")
 		}
 
-		if snapshotRef, _ := vm.FindSnapshot(ctx, "migratekit"); snapshotRef != nil {
-			log.Info("Snapshot already exists")
+		activeSourceLease, err = vmware.AcquireMigrationLease(ctx, vm, recoverSourceLock)
+		if err != nil {
+			return err
+		}
 
-			input := confirmation.New("Delete existing snapshot?", confirmation.Undecided)
-			delete, err := input.RunPrompt()
-			if err != nil {
-				return err
-			}
-
-			if delete {
-				consolidate := true
-				_, err := vm.RemoveSnapshot(ctx, snapshotRef.Value, false, &consolidate)
-				if err != nil {
-					return err
-				}
-			} else {
-				return errors.New("unable to continue without deleting existing snapshot")
-			}
+		if err := prepareMigrationSnapshot(ctx, vm, deleteExistingSnapshot, confirmSnapshotRemoval); err != nil {
+			return err
 		}
 
 		ctx = context.WithValue(ctx, "vm", vm)
@@ -198,6 +218,8 @@ var rootCmd = &cobra.Command{
 		ctx = context.WithValue(ctx, "osType", osType)
 
 		ctx = context.WithValue(ctx, "enableQemuGuestAgent", enableQemuGuestAgent)
+		ctx = context.WithValue(ctx, "guestNetworkConfigs", guestNetworkConfigs)
+		ctx = context.WithValue(ctx, "luksKeys", keyArgs)
 
 		cmd.SetContext(ctx)
 
@@ -278,6 +300,7 @@ var cutoverCmd = &cobra.Command{
 		log.Info("Starting migration cycle")
 
 		servers := vmware_nbdkit.NewNbdkitServers(vddkConfig, vm)
+		servers.ClientSet = clients
 		err = servers.MigrationCycle(ctx, false)
 		if err != nil {
 			return err
@@ -307,6 +330,7 @@ var cutoverCmd = &cobra.Command{
 		}
 
 		servers = vmware_nbdkit.NewNbdkitServers(vddkConfig, vm)
+		servers.ClientSet = clients
 		err = servers.MigrationCycle(ctx, enablev2v)
 		if err != nil {
 			return err
@@ -314,7 +338,7 @@ var cutoverCmd = &cobra.Command{
 
 		log.Info("Final migration cycle completed, spinning up new OpenStack VM")
 
-		err = clients.CreateResourcesForVirtualMachine(ctx, vm, flavorId, networks, availabilityZone)
+		err = clients.CreateResourcesForVirtualMachine(ctx, vm, flavorId, networks, availabilityZone, configDrive)
 		if err != nil {
 			return err
 		}
@@ -326,6 +350,8 @@ var cutoverCmd = &cobra.Command{
 }
 
 func init() {
+	rootCmd.PersistentFlags().BoolVar(&deleteExistingSnapshot, "delete-existing-snapshot", false, "Delete and consolidate an existing migratekit snapshot after the previous migration has stopped")
+
 	rootCmd.PersistentFlags().BoolVar(&debug, "debug", false, "Enable debug logging")
 
 	rootCmd.PersistentFlags().StringVar(&endpoint, "vmware-endpoint", "", "VMware endpoint (hostname or IP only)")
@@ -340,6 +366,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&path, "vmware-path", "", "VMware VM path (e.g. '/Datacenter/vm/VM')")
 	rootCmd.MarkPersistentFlagRequired("vmware-path")
 
+	rootCmd.PersistentFlags().BoolVar(&vmwareInsecure, "vmware-insecure", true, "Skip TLS certificate verification for the vCenter endpoint (set to false to verify it and protect against MITM attacks)")
+
 	rootCmd.PersistentFlags().Var(enumflag.New(&compressionMethod, "compression-method", CompressionMethodOptsIds, enumflag.EnumCaseInsensitive), "compression-method", "Specifies the compression method to use for the disk")
 
 	rootCmd.PersistentFlags().StringVar(&availabilityZone, "availability-zone", "", "Openstack availability zone for blockdevice & server")
@@ -348,11 +376,13 @@ func init() {
 
 	rootCmd.PersistentFlags().Var(enumflag.New(&busType, "disk-bus-type", BusTypeOptsIds, enumflag.EnumCaseInsensitive), "disk-bus-type", "Specifies the type of disk controller to attach disk devices to.")
 
+	rootCmd.PersistentFlags().BoolVar(&recoverSourceLock, "recover-source-lock", false, "Replace a stale source lease only after the previous migration has stopped")
+
 	rootCmd.PersistentFlags().BoolVar(&vzUnsafeVolumeByName, "vz-unsafe-volume-by-name", false, "Only use the name to find a volume - workaround for virtuozzu - dangerous option")
 
-    rootCmd.PersistentFlags().StringVar(&osType, "os-type", "", "Set os_type in the volume (image) metadata, (if set to \"auto\", it tries to detect the type from VMware GuestId)")
+	rootCmd.PersistentFlags().StringVar(&osType, "os-type", "", "Set os_type in the volume (image) metadata, (if set to \"auto\", it tries to detect the type from VMware GuestId)")
 
-    rootCmd.PersistentFlags().BoolVar(&enableQemuGuestAgent, "enable-qemu-guest-agent", false, "Sets the hw_qemu_guest_agent metadata parameter to yes")
+	rootCmd.PersistentFlags().BoolVar(&enableQemuGuestAgent, "enable-qemu-guest-agent", false, "Sets the hw_qemu_guest_agent metadata parameter to yes")
 
 	cutoverCmd.Flags().StringVar(&flavorId, "flavor", "", "OpenStack Flavor ID")
 	cutoverCmd.MarkFlagRequired("flavor")
@@ -363,6 +393,9 @@ func init() {
 	cutoverCmd.Flags().StringSliceVar(&securityGroups, "security-groups", nil, "Openstack security groups, comma separated (e.g. '42c5a89e-4034-4f2a-adea-b33adc9614f4,6647122c-2d46-42f1-bb26-f38007730fdc')")
 
 	cutoverCmd.Flags().BoolVar(&enablev2v, "run-v2v", true, "Run virt2v-inplace on destination VM")
+	cutoverCmd.Flags().BoolVar(&configDrive, "config-drive", false, "Provide destination metadata and network configuration on a config drive")
+	cutoverCmd.Flags().StringArrayVar(&guestNetworkConfigs, "guest-network-config", nil, "Windows guest static IP configuration forwarded to virt-v2v --mac (MAC:ip:ADDRESS,GATEWAY,PREFIX[,DNS...]); repeat for multiple NICs")
+	cutoverCmd.Flags().StringArrayVar(&luksKeyFiles, "luks-key-file", nil, "LUKS unlock key file for conversion (SELECTOR=PATH, where SELECTOR is all, a LUKS UUID, or a libguestfs device path); repeat for multiple keys")
 
 	cutoverCmd.Flags().StringVar(&availabilityZone, "availability-zone", "", "OpenStack availability zone for blockdevice & server")
 	cutoverCmd.MarkFlagRequired("availability-zone")
@@ -372,7 +405,160 @@ func init() {
 }
 
 func main() {
-	if err := rootCmd.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := executeCommand(ctx); err != nil {
 		os.Exit(1)
 	}
+}
+
+func executeCommand(ctx context.Context) (err error) {
+	defer func() {
+		if activeSourceLease == nil {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		if cleanupErr := activeSourceLease.Release(cleanup); cleanupErr != nil {
+			log.WithError(cleanupErr).Error("Failed to release source migration lease")
+			err = errors.Join(err, cleanupErr)
+		}
+		activeSourceLease = nil
+	}()
+	return rootCmd.ExecuteContext(ctx)
+}
+
+func confirmSnapshotRemoval() (bool, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+		return false, errors.New("source has an existing migratekit snapshot: stop the previous migration, review the snapshot, then use --delete-existing-snapshot to remove it or clean it up manually")
+	}
+	return confirmation.New("Delete existing snapshot?", confirmation.Undecided).RunPrompt()
+}
+
+func prepareMigrationSnapshot(ctx context.Context, vm *object.VirtualMachine, allowDelete bool, confirm func() (bool, error)) error {
+	var state mo.VirtualMachine
+	if err := vm.Properties(ctx, vm.Reference(), []string{"snapshot"}, &state); err != nil {
+		return err
+	}
+	if state.Snapshot == nil {
+		return nil
+	}
+	var refs []types.ManagedObjectReference
+	var collect func([]types.VirtualMachineSnapshotTree)
+	collect = func(trees []types.VirtualMachineSnapshotTree) {
+		for _, tree := range trees {
+			if tree.Name == "migratekit" {
+				refs = append(refs, tree.Snapshot)
+			}
+			collect(tree.ChildSnapshotList)
+		}
+	}
+	collect(state.Snapshot.RootSnapshotList)
+	if len(refs) == 0 {
+		return nil
+	}
+	if len(refs) > 1 {
+		return errors.New("multiple migratekit snapshots exist: review and remove the intended snapshots manually before retrying")
+	}
+	if !allowDelete {
+		accepted, err := confirm()
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			return errors.New("unable to continue without deleting existing snapshot")
+		}
+	}
+	consolidate := true
+	task, err := vm.RemoveSnapshot(ctx, refs[0].Value, false, &consolidate)
+	if err != nil {
+		return err
+	}
+	if err := task.Wait(ctx); err != nil {
+		return fmt.Errorf("waiting for existing snapshot removal: %w", err)
+	}
+	return nil
+}
+
+func validateLUKSKeyOptions(values []string, runV2V bool, command string) ([]string, error) {
+	if len(values) > 0 && (command != "cutover" || !runV2V) {
+		return nil, errors.New("--luks-key-file requires cutover with --run-v2v=true")
+	}
+	return vmware_nbdkit.LUKSKeyFileArgs(values)
+}
+
+func validateGuestNetworkOptions(configs []string, runV2V bool, command string, mappings map[string]cmd.NetworkMapping) error {
+	if len(configs) > 0 && (command != "cutover" || !runV2V) {
+		return fmt.Errorf("--guest-network-config requires cutover with --run-v2v=true")
+	}
+	seenMACs := make(map[string]struct{}, len(configs))
+	for _, config := range configs {
+		mac, addresses, found := strings.Cut(config, ":ip:")
+		hardware, err := net.ParseMAC(mac)
+		if !found || err != nil || len(hardware) != 6 || !strings.EqualFold(mac, hardware.String()) {
+			return fmt.Errorf("invalid --guest-network-config %q: expected MAC:ip:ADDRESS,GATEWAY,PREFIX[,DNS...]", config)
+		}
+		normalizedMAC := hardware.String()
+		if _, dup := seenMACs[normalizedMAC]; dup {
+			return fmt.Errorf("duplicate --guest-network-config entry for MAC %s", normalizedMAC)
+		}
+		seenMACs[normalizedMAC] = struct{}{}
+		if len(mappings) > 0 {
+			if _, ok := mappings[normalizedMAC]; !ok {
+				return fmt.Errorf("--guest-network-config MAC %s does not match any --network-mapping", normalizedMAC)
+			}
+		}
+		fields := strings.Split(addresses, ",")
+		ip := net.ParseIP(fields[0])
+		if ip == nil {
+			return fmt.Errorf("invalid --guest-network-config IP address in %q", config)
+		}
+		if len(fields) > 1 && fields[1] != "" {
+			gateway := net.ParseIP(fields[1])
+			if gateway == nil || (gateway.To4() == nil) != (ip.To4() == nil) {
+				return fmt.Errorf("invalid --guest-network-config gateway in %q", config)
+			}
+		}
+		if len(fields) > 2 && fields[2] != "" {
+			prefix, err := strconv.Atoi(fields[2])
+			max := 128
+			if ip.To4() != nil {
+				max = 32
+			}
+			if err != nil || prefix < 1 || prefix > max {
+				return fmt.Errorf("invalid --guest-network-config prefix length in %q", config)
+			}
+		}
+		if len(fields) > 3 {
+			for _, dns := range fields[3:] {
+				if net.ParseIP(dns) == nil {
+					return fmt.Errorf("invalid --guest-network-config DNS address in %q", config)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateGuestNetworkMACsOnVM(configs []string, devices []types.BaseVirtualDevice) error {
+	if len(configs) == 0 {
+		return nil
+	}
+	vmMACs := make(map[string]struct{})
+	for _, device := range devices {
+		if nic, ok := device.(types.BaseVirtualEthernetCard); ok {
+			mac := strings.ToLower(nic.GetVirtualEthernetCard().MacAddress)
+			if mac != "" {
+				vmMACs[mac] = struct{}{}
+			}
+		}
+	}
+	for _, config := range configs {
+		mac, _, _ := strings.Cut(config, ":ip:")
+		normalized := strings.ToLower(mac)
+		if _, ok := vmMACs[normalized]; !ok {
+			return fmt.Errorf("--guest-network-config MAC %s does not match any NIC on the source VM", normalized)
+		}
+	}
+	return nil
 }

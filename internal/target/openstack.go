@@ -3,13 +3,16 @@ package target
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/volumeattach"
 	log "github.com/sirupsen/logrus"
@@ -21,9 +24,12 @@ import (
 )
 
 type OpenStack struct {
-	VirtualMachine *object.VirtualMachine
-	Disk           *types.VirtualDisk
-	ClientSet      *openstack.ClientSet
+	VirtualMachine      *object.VirtualMachine
+	Disk                *types.VirtualDisk
+	ClientSet           *openstack.ClientSet
+	attachmentRequested bool
+	instanceUUID        string
+	volumeID            string
 }
 
 type VolumeCreateOpts struct {
@@ -38,11 +44,27 @@ func NewOpenStack(ctx context.Context, vm *object.VirtualMachine, disk *types.Vi
 		return nil, err
 	}
 
+	return NewOpenStackWithClientSet(clientSet, vm, disk), nil
+}
+
+func NewOpenStackWithClientSet(clientSet *openstack.ClientSet, vm *object.VirtualMachine, disk *types.VirtualDisk) *OpenStack {
 	return &OpenStack{
 		VirtualMachine: vm,
 		Disk:           disk,
 		ClientSet:      clientSet,
-	}, nil
+	}
+}
+
+func (t *OpenStack) VolumeID(ctx context.Context) (string, error) {
+	if t.volumeID != "" {
+		return t.volumeID, nil
+	}
+	volume, err := t.ClientSet.GetVolumeForDisk(ctx, t.VirtualMachine, t.Disk)
+	if err != nil {
+		return "", err
+	}
+	t.volumeID = volume.ID
+	return t.volumeID, nil
 }
 
 func (t *OpenStack) GetDisk() *types.VirtualDisk {
@@ -50,14 +72,22 @@ func (t *OpenStack) GetDisk() *types.VirtualDisk {
 }
 
 func findDevice(volumeID string) (string, error) {
-	files, err := os.ReadDir("/dev/disk/by-id/")
+	return findDeviceInDir("/dev/disk/by-id", volumeID)
+}
+
+func findDeviceInDir(deviceDir, volumeID string) (string, error) {
+	files, err := os.ReadDir(deviceDir)
+	if errors.Is(err, os.ErrNotExist) {
+		// udev may not create this directory until the first volume appears.
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
 
 	for _, file := range files {
 		if strings.Contains(file.Name(), volumeID[:18]) {
-			devicePath, err := filepath.EvalSymlinks(filepath.Join("/dev/disk/by-id/", file.Name()))
+			devicePath, err := filepath.EvalSymlinks(filepath.Join(deviceDir, file.Name()))
 			if err != nil {
 				return "", err
 			}
@@ -71,6 +101,10 @@ func findDevice(volumeID string) (string, error) {
 
 func (t *OpenStack) Connect(ctx context.Context) error {
 	volume, err := t.ClientSet.GetVolumeForDisk(ctx, t.VirtualMachine, t.Disk)
+	if err == nil && int64(volume.Size)*1024*1024*1024 < t.Disk.CapacityInBytes {
+		required := (t.Disk.CapacityInBytes + 1024*1024*1024 - 1) / (1024 * 1024 * 1024)
+		return fmt.Errorf("destination volume %s is %d GiB but source disk requires %d GiB: enlarge the destination and remove its change_id metadata before retrying a full copy", volume.ID, volume.Size, required)
+	}
 	volumeMetadata := map[string]string{
 		"migrate_kit": "true",
 		"vm":          t.VirtualMachine.Reference().Value,
@@ -78,11 +112,6 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 	}
 
 	opts := ctx.Value("volumeCreateOpts").(*VolumeCreateOpts)
-
-	if opts.BusType == "scsi" {
-		volumeMetadata["hw_disk_bus"] = "scsi"
-		volumeMetadata["hw_scsi_model"] = "virtio-scsi"
-	}
 
 	if errors.Is(err, openstack.ErrorVolumeNotFound) {
 		log.Info("Creating new volume")
@@ -119,18 +148,8 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 			}).Info("VMware GustId")
 
 			volumeImageMetadata := map[string]string{}
-			switch osTypeCMD := ctx.Value("osType").(string); osTypeCMD {
-			case "auto":
-				guestIdLower := strings.ToLower(o.Config.GuestId)
-				vmOsType := "linux" // linux is the default os type, TODO: Add mapping for all possible GuestIds
-				if strings.Contains(guestIdLower, "windows") {
-					vmOsType = "windows"
-				}
-				volumeImageMetadata["os_type"] = vmOsType
-			case "":
-			default:
-				volumeImageMetadata["os_type"] = osTypeCMD
-
+			if osType := requestedOSType(ctx.Value("osType").(string), o.Config.GuestId); osType != "" {
+				volumeImageMetadata["os_type"] = osType
 			}
 
 			if osType, ok := volumeImageMetadata["os_type"]; ok {
@@ -165,14 +184,36 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 				}
 			}
 
-			err = volumes.SetImageMetadata(ctx, t.ClientSet.BlockStorage, volume.ID, volumes.ImageMetadataOpts{
-				Metadata: volumeImageMetadata,
-			}).ExtractErr()
-			if err != nil {
-				return err
+			if len(volumeImageMetadata) > 0 {
+				err = volumes.SetImageMetadata(ctx, t.ClientSet.BlockStorage, volume.ID, volumes.ImageMetadataOpts{
+					Metadata: volumeImageMetadata,
+				}).ExtractErr()
+				if err != nil {
+					return err
+				}
+				if volume.VolumeImageMetadata == nil {
+					volume.VolumeImageMetadata = make(map[string]string, len(volumeImageMetadata))
+				}
+				for k, v := range volumeImageMetadata {
+					volume.VolumeImageMetadata[k] = v
+				}
 			}
 		}
 	} else if err != nil {
+		return err
+	} else if err := t.reconcileOSType(ctx, volume); err != nil {
+		return err
+	}
+
+	t.volumeID = volume.ID
+
+	if err := t.ensureGuestAgentMetadata(ctx, volume); err != nil {
+		return err
+	}
+
+	// Replication may have created this volume with a different bus, or with
+	// an older Migratekit that put these properties in ordinary metadata.
+	if err := t.ensureVolumeBusMetadata(ctx, volume, opts); err != nil {
 		return err
 	}
 
@@ -180,21 +221,23 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 		"volume_id": volume.ID,
 	}).Info("Attaching volume")
 
-	path, err := t.GetPath(ctx)
+	path, err := findDevice(volume.ID)
+	if err != nil {
+		return err
+	}
+
+	instanceUUID, err := t.currentInstanceUUID(ctx)
 	if err != nil {
 		return err
 	}
 
 	if path == "" {
-		instanceUUID, err := openstack.GetCurrentInstanceUUID()
-		if err != nil {
-			return err
-		}
 
 		log.WithFields(log.Fields{
 			"instance_uuid": instanceUUID,
 		}).Info("Detected instance UUID, attaching volume...")
 
+		t.attachmentRequested = true
 		_, err = volumeattach.Create(ctx, t.ClientSet.Compute, instanceUUID, volumeattach.CreateOpts{
 			VolumeID: volume.ID,
 		}).Extract()
@@ -208,6 +251,8 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 
 		for {
 			select {
+			case <-ctx.Done():
+				return ctx.Err()
 			case <-timeoutTimer:
 				return errors.New("timed out waiting for volume to attach")
 			case <-ticker.C:
@@ -235,6 +280,92 @@ func (t *OpenStack) Connect(ctx context.Context) error {
 	return nil
 }
 
+func requestedOSType(option, guestID string) string {
+	if option != "auto" {
+		return option
+	}
+	if vmware.IsWindowsGuest(guestID) {
+		return "windows"
+	}
+	return "linux"
+}
+
+func (t *OpenStack) reconcileOSType(ctx context.Context, volume *volumes.Volume) error {
+	option, _ := ctx.Value("osType").(string)
+	if option == "" {
+		return nil
+	}
+	var guestID string
+	if option == "auto" {
+		var vm mo.VirtualMachine
+		if err := t.VirtualMachine.Properties(ctx, t.VirtualMachine.Reference(), []string{"config.guestId"}, &vm); err != nil {
+			return err
+		}
+		guestID = vm.Config.GuestId
+	}
+	osType := requestedOSType(option, guestID)
+	if volume.VolumeImageMetadata["os_type"] == osType {
+		return nil
+	}
+	return volumes.SetImageMetadata(ctx, t.ClientSet.BlockStorage, volume.ID, volumes.ImageMetadataOpts{
+		Metadata: map[string]string{"os_type": osType},
+	}).ExtractErr()
+}
+
+func (t *OpenStack) ensureVolumeBusMetadata(ctx context.Context, volume *volumes.Volume, opts *VolumeCreateOpts) error {
+	metadata := map[string]string{"hw_disk_bus": "virtio"}
+	if opts.BusType == "scsi" {
+		metadata["hw_disk_bus"] = "scsi"
+		metadata["hw_scsi_model"] = "virtio-scsi"
+	}
+	needsUpdate := false
+	for key, value := range metadata {
+		if volume.VolumeImageMetadata[key] != value {
+			needsUpdate = true
+			break
+		}
+	}
+	if needsUpdate {
+		if err := volumes.SetImageMetadata(ctx, t.ClientSet.BlockStorage, volume.ID, volumes.ImageMetadataOpts{
+			Metadata: metadata,
+		}).ExtractErr(); err != nil {
+			return err
+		}
+		if volume.VolumeImageMetadata == nil {
+			volume.VolumeImageMetadata = make(map[string]string, len(metadata))
+		}
+		for key, value := range metadata {
+			volume.VolumeImageMetadata[key] = value
+		}
+	}
+	if opts.BusType != "scsi" {
+		if _, ok := volume.VolumeImageMetadata["hw_scsi_model"]; ok {
+			if err := t.unsetVolumeImageMetadata(ctx, volume.ID, "hw_scsi_model"); err != nil {
+				return err
+			}
+			delete(volume.VolumeImageMetadata, "hw_scsi_model")
+		}
+	}
+	return nil
+}
+
+func (t *OpenStack) unsetVolumeImageMetadata(ctx context.Context, volumeID, key string) error {
+	body := map[string]any{
+		"os-unset_image_metadata": map[string]string{
+			"key": key,
+		},
+	}
+	resp, err := t.ClientSet.BlockStorage.Post(
+		ctx,
+		t.ClientSet.BlockStorage.ServiceURL("volumes", volumeID, "action"),
+		body,
+		nil,
+		&gophercloud.RequestOpts{OkCodes: []int{200}},
+	)
+	_, _, err = gophercloud.ParseResponse(resp, err)
+	return err
+}
+
 func (t *OpenStack) createVolume(ctx context.Context, opts *VolumeCreateOpts, metadata map[string]string) (*volumes.Volume, error) {
 	log.Info("Creating new volume")
 	volume, err := volumes.Create(ctx, t.ClientSet.BlockStorage, volumes.CreateOpts{
@@ -260,17 +391,30 @@ func (t *OpenStack) createVolume(ctx context.Context, opts *VolumeCreateOpts, me
 }
 
 func (t *OpenStack) GetPath(ctx context.Context) (string, error) {
-	volume, err := t.ClientSet.GetVolumeForDisk(ctx, t.VirtualMachine, t.Disk)
+	volumeID, err := t.VolumeID(ctx)
 	if err != nil {
 		return "", err
 	}
 
-	devicePath, err := findDevice(volume.ID)
+	devicePath, err := findDevice(volumeID)
 	if err != nil {
 		return "", err
 	}
 
 	return devicePath, nil
+}
+
+// Retain the identity used to attach a volume so cleanup does not depend on a
+// fresh metadata response after a long copy or an interrupted attachment.
+func (t *OpenStack) currentInstanceUUID(ctx context.Context) (string, error) {
+	if t.instanceUUID == "" {
+		id, err := openstack.GetCurrentInstanceUUID(ctx)
+		if err != nil {
+			return "", err
+		}
+		t.instanceUUID = id
+	}
+	return t.instanceUUID, nil
 }
 
 func (t *OpenStack) Disconnect(ctx context.Context) error {
@@ -281,29 +425,59 @@ func (t *OpenStack) Disconnect(ctx context.Context) error {
 		return err
 	}
 
-	devicePath, err := findDevice(volume.ID)
+	if len(volume.Attachments) == 0 && volume.Status == "available" && !t.attachmentRequested {
+		return nil
+	}
+	instanceUUID, err := t.currentInstanceUUID(ctx)
 	if err != nil {
 		return err
 	}
-
-	if devicePath != "" {
-		instanceUUID, err := openstack.GetCurrentInstanceUUID()
+	owned := false
+	for _, attachment := range volume.Attachments {
+		if attachment.ServerID == instanceUUID {
+			owned = true
+			break
+		}
+	}
+	// Nova can have an attachment record before Cinder exposes it.
+	if !owned && (t.attachmentRequested || len(volume.Attachments) == 0) {
+		pages, err := volumeattach.List(t.ClientSet.Compute, instanceUUID).AllPages(ctx)
 		if err != nil {
 			return err
 		}
-
-		err = volumeattach.Delete(ctx, t.ClientSet.Compute, instanceUUID, volume.ID).ExtractErr()
+		attachments, err := volumeattach.ExtractVolumeAttachments(pages)
 		if err != nil {
 			return err
 		}
-
-		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		for _, attachment := range attachments {
+			if attachment.VolumeID == volume.ID {
+				owned = true
+				break
+			}
+		}
+	}
+	if owned {
+		if err := volumeattach.Delete(ctx, t.ClientSet.Compute, instanceUUID, volume.ID).ExtractErr(); err != nil && !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+			return err
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
-
-		err = volumes.WaitForStatus(ctx, t.ClientSet.BlockStorage, volume.ID, "available")
-		if err != nil {
+		if err := volumes.WaitForStatus(waitCtx, t.ClientSet.BlockStorage, volume.ID, "available"); err != nil {
 			return errors.Join(errors.New("timed out waiting for volume to be available"), err)
 		}
+		t.attachmentRequested = false
+		return nil
+	}
+	// Nova may already have cleared its attachment record while Cinder is still
+	// finishing detach; wait for the volume to become available before returning.
+	if volume.Status == "detaching" && (t.attachmentRequested || len(volume.Attachments) == 0) {
+		waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		if err := volumes.WaitForStatus(waitCtx, t.ClientSet.BlockStorage, volume.ID, "available"); err != nil {
+			return errors.Join(errors.New("timed out waiting for volume to be available"), err)
+		}
+		t.attachmentRequested = false
+		return nil
 	}
 
 	return nil
@@ -339,8 +513,13 @@ func (t *OpenStack) WriteChangeID(ctx context.Context, changeID *vmware.ChangeID
 	volume, err := t.ClientSet.GetVolumeForDisk(ctx, t.VirtualMachine, t.Disk)
 	if errors.Is(err, openstack.ErrorVolumeNotFound) {
 		return nil
+	} else if err != nil {
+		return err
 	}
 
+	if volume.Metadata == nil {
+		volume.Metadata = make(map[string]string)
+	}
 	volume.Metadata["change_id"] = changeID.Value
 
 	_, err = volumes.Update(ctx, t.ClientSet.BlockStorage, volume.ID, volumes.UpdateOpts{

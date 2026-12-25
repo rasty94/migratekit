@@ -16,6 +16,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/ports"
 	log "github.com/sirupsen/logrus"
 	"github.com/vexxhost/migratekit/cmd"
+	"github.com/vexxhost/migratekit/internal/vmware"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
@@ -34,10 +35,21 @@ type PortCreateOpts struct {
 }
 
 func NewClientSet(ctx context.Context) (*ClientSet, error) {
+	requestTimeout := 2 * time.Minute
+	if value := os.Getenv("MIGRATEKIT_OPENSTACK_REQUEST_TIMEOUT"); value != "" {
+		var err error
+		requestTimeout, err = time.ParseDuration(value)
+		if err != nil || requestTimeout <= 0 {
+			return nil, errors.New("MIGRATEKIT_OPENSTACK_REQUEST_TIMEOUT must be a positive duration such as 2m")
+		}
+	}
 	opts, err := openstack.AuthOptionsFromEnv()
 	if err != nil {
 		return nil, err
 	}
+
+	// A disk copy can outlive the initial authentication token.
+	opts.AllowReauth = true
 
 	provider, err := openstack.NewClient(opts.IdentityEndpoint)
 	if err != nil {
@@ -47,6 +59,9 @@ func NewClientSet(ctx context.Context) (*ClientSet, error) {
 	ua := gophercloud.UserAgent{}
 	ua.Prepend("migratekit")
 	provider.UserAgent = ua
+	// Bound individual API requests, including response bodies. This does not
+	// impose a deadline on disk copying or asynchronous operation polling.
+	provider.HTTPClient.Timeout = requestTimeout
 
 	config := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -56,9 +71,16 @@ func NewClientSet(ctx context.Context) (*ClientSet, error) {
 		config.InsecureSkipVerify = true
 	}
 
-	provider.HTTPClient.Transport = &http.Transport{
-		TLSClientConfig: config,
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+		}
 	}
+	transport.TLSClientConfig = config
+	provider.HTTPClient.Transport = transport
 
 	err = openstack.Authenticate(ctx, provider, opts)
 	if err != nil {
@@ -161,7 +183,7 @@ func (c *ClientSet) GetVolumeListForDiskOld(ctx context.Context, vm *object.Virt
 }
 
 func (c *ClientSet) EnsurePortsForVirtualMachine(ctx context.Context, vm *object.VirtualMachine, networkMappings *cmd.NetworkMappingFlag) ([]servers.Network, error) {
-	devices, err := vm.Device(context.Background())
+	devices, err := vm.Device(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -242,23 +264,23 @@ func (c *ClientSet) EnsurePortsForVirtualMachine(ctx context.Context, vm *object
 	return networks, nil
 }
 
-func (c *ClientSet) CreateResourcesForVirtualMachine(ctx context.Context, vm *object.VirtualMachine, flavor string, networks []servers.Network, availabilityZone string) error {
+func (c *ClientSet) CreateResourcesForVirtualMachine(ctx context.Context, vm *object.VirtualMachine, flavor string, networks []servers.Network, availabilityZone string, configDrive bool) error {
 	var o mo.VirtualMachine
 	err := vm.Properties(ctx, vm.Reference(), []string{"config"}, &o)
 	if err != nil {
 		return err
 	}
 
-	devices, err := vm.Device(context.Background())
+	devices, err := vm.Device(ctx)
 	if err != nil {
 		return err
 	}
 
 	var blockDevices []servers.BlockDevice
-	disks := devices.SelectByType((*types.VirtualDisk)(nil))
+	disks := vmware.DisksInBootOrder(devices, o.Config.BootOptions)
 	diskIndex := 0
 	for _, disk := range disks {
-		vd := disk.(*types.VirtualDisk)
+		vd := disk
 		volume, err := c.GetVolumeForDisk(ctx, vm, vd)
 		if err != nil {
 			return err
@@ -273,13 +295,18 @@ func (c *ClientSet) CreateResourcesForVirtualMachine(ctx context.Context, vm *ob
 		diskIndex++
 	}
 
-	server, err := servers.Create(ctx, c.Compute, servers.CreateOpts{
+	createOpts := servers.CreateOpts{
 		Name:             o.Config.Name,
 		FlavorRef:        flavor,
 		Networks:         networks,
 		BlockDevice:      blockDevices,
 		AvailabilityZone: availabilityZone,
-	}, servers.SchedulerHintOpts{}).Extract()
+	}
+	if configDrive {
+		createOpts.ConfigDrive = &configDrive
+	}
+
+	server, err := servers.Create(ctx, c.Compute, createOpts, servers.SchedulerHintOpts{}).Extract()
 	if err != nil {
 		return err
 	}
